@@ -1,0 +1,85 @@
+name: Restore original Gamma website
+on:
+  push:
+    branches: [main]
+    paths: ['gamma-web-main.zip', 'RECOVERY.md', 'archive/**', '.github/workflows/gamma-original.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: gamma-pages
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Extract original website
+        run: unzip -q gamma-web-main.zip
+      - name: Restore recovered programme and configure hosting
+        env:
+          SITE_BASE: https://profjavierdelucas.github.io/Gamma-seminar/
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, json, collections, re
+          root = pathlib.Path('gamma-web-main')
+          (root / '.env.production').write_text('VITE_BASE_URL=' + os.environ['SITE_BASE'] + '\n')
+          def rows(path):
+              if not pathlib.Path(path).exists(): return []
+              result = []
+              for line in pathlib.Path(path).read_text().splitlines():
+                  parts = [p.strip() for p in line.strip().strip('|').split('|')]
+                  if parts and re.fullmatch(r'\d{4}-\d{2}-\d{2}',parts[0]): result.append(parts)
+              return result
+          meta = {r[0]:r for r in rows('archive/scientific-metadata.md') if len(r)>=4}
+          groups = collections.defaultdict(list)
+          for date, speaker, title in (r[:3] for r in rows('RECOVERY.md') if len(r)>=3):
+              y, m, d = map(int,date.split('-'))
+              semester = 'Winter' if (m,d)>(8,14) else 'Summer'
+              season = f'{semester} {y}'
+              info = meta.get(date,[])
+              institution = info[2] if len(info)>2 and info[2]!='Not yet checked' else 'Affiliation not yet recovered'
+              groups[season].append(dict(title=None if title=='TBA' else title, abstract=None, date=date+'T15:15:00+01:00', speakers=[dict(name=speaker,institution=institution)], videoURL=None, season=season, resources=[]))
+          current = pathlib.Path(root/'public/data')
+          current.mkdir(parents=True,exist_ok=True)
+          groups.setdefault('Winter 2026',[])
+          seasons = sorted(groups,key=lambda s:(int(s.split()[1]),s.startswith('Winter')))
+          (current/'seasons.json').write_text(json.dumps(seasons,ensure_ascii=False,indent=2))
+          for season, entries in groups.items():
+              sem,y=season.split()
+              p=current/'conferences'/y/(sem.lower()+'.json')
+              p.parent.mkdir(parents=True,exist_ok=True)
+              p.write_text(json.dumps(sorted(entries,key=lambda r:r['date']),ensure_ascii=False,indent=2))
+          for f in root.glob('*.html'):
+              s=f.read_text()
+              s=s.replace('<gamma-logo-container/>','<gamma-logo-container></gamma-logo-container>')
+              if f.name=='index.html':
+                  s=s.replace('<gamma-section title="Topics">','<gamma-section title="Archive restoration"><p>The original website has been restored from a source snapshot dated 7 October 2026. Conference records are partial reconstructions from faculty announcements; missing titles, abstracts and recordings are still being recovered.</p><p><a href="https://www.youtube.com/@GammaSeminar">Gamma Seminar recordings on YouTube</a></p></gamma-section><gamma-section title="Topics">')
+              f.write_text(s)
+          p=root/'src/components/ConferenceResourceItem.ts'
+          p.write_text(p.read_text().replace('VITE_BASE_URL}/img/','VITE_BASE_URL}img/'))
+          PY
+      - name: Install dependencies
+        working-directory: gamma-web-main
+        run: npm ci
+      - name: Build original site
+        working-directory: gamma-web-main
+        run: npm run build
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: gamma-web-main/dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
